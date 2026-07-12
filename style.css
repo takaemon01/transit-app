@@ -1,0 +1,225 @@
+// app.js
+// 動作確認用フロントエンドのロジック本体。
+(function () {
+  const CFG = window.APP_CONFIG;
+  let stopsById = {};
+  let lastSearchResult = null;
+  let currentTab = "recommended";
+  let map;
+
+  async function fetchJSON(url) {
+    const res = await fetch(url);
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.error || `HTTPエラー: ${res.status}`);
+    }
+    return res.json();
+  }
+
+  function populateSelect(selectEl, stops) {
+    selectEl.innerHTML = "";
+    stops
+      .slice()
+      .sort((a, b) => a.name_ja.localeCompare(b.name_ja, "ja"))
+      .forEach((s) => {
+        const opt = document.createElement("option");
+        opt.value = s.stop_id;
+        opt.textContent = `${s.name_ja}(${s.name_en})`;
+        selectEl.appendChild(opt);
+      });
+  }
+
+  function initMap(stops) {
+    map = new maplibregl.Map({
+      container: "map",
+      style: CFG.MAP_STYLE_URL,
+      center: [139.77, 35.68],
+      zoom: 11,
+    });
+    map.addControl(new maplibregl.NavigationControl(), "top-right");
+
+    map.on("load", () => {
+      stops.forEach((s) => {
+        const el = document.createElement("div");
+        el.style.width = "10px";
+        el.style.height = "10px";
+        el.style.borderRadius = "50%";
+        el.style.background = "#1f7a4d";
+        el.style.border = "2px solid #fff";
+        el.style.boxShadow = "0 0 2px rgba(0,0,0,0.4)";
+        el.style.cursor = "pointer";
+
+        const popup = new maplibregl.Popup({ offset: 12, closeButton: false }).setText(
+          `${s.name_ja} / ${s.name_en}`
+        );
+
+        const marker = new maplibregl.Marker({ element: el })
+          .setLngLat([s.lng, s.lat])
+          .setPopup(popup)
+          .addTo(map);
+
+        el.addEventListener("click", () => onStopClicked(s.stop_id));
+      });
+    });
+  }
+
+  function onStopClicked(stopId) {
+    const fromSelect = document.getElementById("fromSelect");
+    const toSelect = document.getElementById("toSelect");
+    // 出発駅が空欄っぽい(未選択のまま初期値)場合は出発駅に、それ以外は到着駅にセットする、
+    // という単純なルールにしてある(細かいUXは今後調整)。
+    if (!fromSelect.dataset.touched) {
+      fromSelect.value = stopId;
+      fromSelect.dataset.touched = "1";
+    } else {
+      toSelect.value = stopId;
+    }
+  }
+
+  function formatMinutesLabel(mins) {
+    if (mins == null) return "";
+    return `${mins}分`;
+  }
+
+  function renderLegs(container, legs) {
+    legs.forEach((leg) => {
+      const row = document.createElement("div");
+      row.className = "leg";
+
+      const chip = document.createElement("span");
+      if (leg.is_walk) {
+        chip.className = "route-chip walk";
+        chip.textContent = "徒歩";
+      } else {
+        chip.className = "route-chip";
+        chip.style.background = "#" + (leg.route_color || "888888");
+        chip.textContent = leg.route_name || leg.route_id;
+      }
+      row.appendChild(chip);
+
+      const text = document.createElement("div");
+      let html = `${leg.from_stop_name} → ${leg.to_stop_name}`;
+      row.appendChild(text);
+      text.innerHTML = html;
+
+      const times = document.createElement("span");
+      times.className = "times";
+      times.textContent = `${leg.departure_time} → ${leg.arrival_time}`;
+      row.appendChild(times);
+
+      if (leg.status === "delayed" && leg.delay_minutes) {
+        const delay = document.createElement("span");
+        delay.className = "delay";
+        delay.textContent = `⚠遅延 ${formatMinutesLabel(leg.delay_minutes)}`;
+        row.appendChild(delay);
+      }
+
+      container.appendChild(row);
+    });
+  }
+
+  async function renderFareRow(container, tab) {
+    const row = document.createElement("div");
+    row.className = "currency-row";
+
+    if (!tab.fare_known) {
+      row.textContent = "運賃データがありません(このサンプルでは一部区間のみ運賃を用意しています)";
+      container.appendChild(row);
+      return;
+    }
+
+    const currencySelect = document.getElementById("currencySelect");
+    const targetCurrency = currencySelect.value;
+    let label = `運賃: ${tab.fare_total} ${tab.fare_currency}(ダミー値)`;
+
+    if (targetCurrency !== tab.fare_currency) {
+      try {
+        const rate = await fetchJSON(
+          `${CFG.CURRENCY_API_BASE}/latest?base=${tab.fare_currency}&symbols=${targetCurrency}`
+        );
+        const converted = (tab.fare_total * rate.rates[targetCurrency]).toFixed(2);
+        label += ` ≈ ${converted} ${targetCurrency}`;
+      } catch (e) {
+        label += `(${targetCurrency}への換算に失敗しました)`;
+      }
+    }
+
+    row.textContent = label;
+    container.appendChild(row);
+  }
+
+  function renderTab(tabLabel) {
+    const results = document.getElementById("results");
+    results.innerHTML = "";
+
+    if (!lastSearchResult || !lastSearchResult.tabs[tabLabel]) {
+      results.innerHTML = '<div class="empty-state">この条件では経路が見つかりませんでした。</div>';
+      return;
+    }
+
+    const tab = lastSearchResult.tabs[tabLabel];
+
+    const summary = document.createElement("div");
+    summary.className = "result-summary";
+    summary.innerHTML = `到着 <strong>${tab.arrival_time}</strong> / 乗換 ${tab.transfer_count}回`;
+    results.appendChild(summary);
+
+    renderLegs(results, tab.legs);
+    renderFareRow(results, tab);
+  }
+
+  function setupTabButtons() {
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        currentTab = btn.dataset.tab;
+        renderTab(currentTab);
+      });
+    });
+  }
+
+  async function runSearch() {
+    const from = document.getElementById("fromSelect").value;
+    const to = document.getElementById("toSelect").value;
+    const time = document.getElementById("timeInput").value;
+
+    if (!from || !to || !time) return;
+
+    const results = document.getElementById("results");
+    results.innerHTML = '<div class="empty-state">検索中...</div>';
+
+    try {
+      const data = await fetchJSON(
+        `${CFG.API_BASE_URL}/api/search?from=${encodeURIComponent(from)}&to=${encodeURIComponent(
+          to
+        )}&time=${encodeURIComponent(time)}`
+      );
+      lastSearchResult = data;
+      document.getElementById("tabs").style.display = "flex";
+      renderTab(currentTab);
+    } catch (e) {
+      results.innerHTML = `<div class="empty-state">検索に失敗しました: ${e.message}</div>`;
+    }
+  }
+
+  async function init() {
+    setupTabButtons();
+    document.getElementById("searchBtn").addEventListener("click", runSearch);
+    document.getElementById("currencySelect").addEventListener("change", () => renderTab(currentTab));
+
+    try {
+      const stops = await fetchJSON(`${CFG.API_BASE_URL}/api/stops`);
+      stopsById = Object.fromEntries(stops.map((s) => [s.stop_id, s]));
+      populateSelect(document.getElementById("fromSelect"), stops);
+      populateSelect(document.getElementById("toSelect"), stops);
+      initMap(stops);
+    } catch (e) {
+      document.getElementById("results").innerHTML =
+        `<div class="empty-state">バックエンドに接続できませんでした: ${e.message}<br/>` +
+        `docker compose up --build でDB+バックエンドを起動してから再読み込みしてください。</div>`;
+    }
+  }
+
+  document.addEventListener("DOMContentLoaded", init);
+})();

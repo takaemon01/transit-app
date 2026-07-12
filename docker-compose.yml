@@ -1,0 +1,5 @@
+# このファイルを .env にコピーして使う想定(docker-compose.yml では今のところ
+# 値を直接書いているため必須ではないが、将来的に環境ごとに値を切り替える時のひな形)
+
+DATABASE_URL=postgres://transit:transit_dev_password@localhost:5432/transit?sslmode=disable
+PORT=8080
